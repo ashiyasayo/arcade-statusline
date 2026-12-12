@@ -267,3 +267,120 @@ impl Theme for Pacman {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ContextWindow, ModelField, RateLimit, RateLimits};
+
+    // 輸出行序：0 header、1 上框、2 遊戲列、3 下框、4 footer
+    const BOARD_LINES: std::ops::RangeInclusive<usize> = 1..=3;
+
+    fn render_lines(input: &Input, width: usize) -> Vec<String> {
+        Pacman
+            .render(input, &RawState::default(), width)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn full_status_input() -> Input {
+        Input {
+            model: ModelField::Obj {
+                display_name: Some("Opus".to_string()),
+                id: None,
+            },
+            version: Some("2.1.0".to_string()),
+            context_window: ContextWindow {
+                used_percentage: 50.0,
+                context_window_size: Some(1_000_000),
+                total_tokens: None,
+            },
+            rate_limits: RateLimits {
+                // resets_at 設為 None，避免倒數字串長度隨執行時間變動
+                five_hour: Some(RateLimit {
+                    used_percentage: 50.0,
+                    resets_at: None,
+                }),
+                seven_day: Some(RateLimit {
+                    used_percentage: 50.0,
+                    resets_at: None,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn test_board_lines_match_requested_width() {
+        let input = Input::default();
+        for width in [40, 80, 120] {
+            let lines = render_lines(&input, width);
+            for index in BOARD_LINES {
+                assert_eq!(
+                    visible_width(&lines[index]),
+                    width,
+                    "board line {index} at width {width}: {:?}",
+                    lines[index],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wider_width_extends_map() {
+        // context 0% 時 Pac-Man 固定在起點，其右側皆為豆子，豆子數量反映地圖長度
+        let input = Input::default();
+        let count_dots = |width: usize| render_lines(&input, width)[2].matches('·').count();
+
+        let narrow_dots = count_dots(40);
+        let wide_dots = count_dots(100);
+
+        assert!(narrow_dots > 0);
+        assert_eq!(wide_dots - narrow_dots, 60);
+    }
+
+    #[test]
+    fn test_width_below_minimum_is_clamped() {
+        let input = Input::default();
+        for width in [0, 10, MIN_TOTAL_W - 1] {
+            let lines = render_lines(&input, width);
+            for index in BOARD_LINES {
+                assert_eq!(visible_width(&lines[index]), MIN_TOTAL_W);
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_lines_fit_width_with_full_status_content() {
+        let width = 60;
+        let lines = render_lines(&full_status_input(), width);
+
+        assert_eq!(lines.len(), 5, "expected header, board and footer");
+        assert!(lines[0].contains("50%"));
+        assert!(lines[4].contains("5h"));
+        for line in &lines {
+            assert_eq!(
+                visible_width(line),
+                width,
+                "line width {} != {width}: {line:?}",
+                visible_width(line),
+            );
+        }
+    }
+
+    #[test]
+    fn test_game_over_footer_fits_width() {
+        let mut input = full_status_input();
+        input.rate_limits.five_hour = Some(RateLimit {
+            used_percentage: 100.0,
+            resets_at: None,
+        });
+        let width = 60;
+        let lines = render_lines(&input, width);
+
+        assert!(lines[4].contains("GAME OVER"));
+        for line in &lines {
+            assert_eq!(visible_width(line), width, "{line:?}");
+        }
+    }
+}
