@@ -38,6 +38,18 @@ fn rep_hline(n: usize) -> String {
     (0..n).map(|_| format!("{BLUE}═{NC}")).collect()
 }
 
+/// Minimum spacing between the left and right header blocks.
+const HEADER_MIN_GAP: usize = 2;
+
+/// 將 header 左右區塊對齊到 `width`；保留最少間距仍放不下時回傳 None，交由呼叫端改用精簡版本。
+fn align_header(left: &str, right: &str, width: usize) -> Option<String> {
+    let content_width = visible_width(left) + visible_width(right);
+    if content_width + HEADER_MIN_GAP > width {
+        return None;
+    }
+    Some(format!("{left}{}{right}", " ".repeat(width - content_width)))
+}
+
 pub struct Pacman;
 
 impl Theme for Pacman {
@@ -169,34 +181,30 @@ impl Theme for Pacman {
         let ctx_size = input.context_window.size().map(fmt_tokens).unwrap_or_default();
         let model_str = input.model.display().unwrap_or_default();
 
-        let mut left_plain = "CLAUDE".to_string();
+        let left_base = format!("{ORANGE}CLAUDE{NC}");
+        let mut left_full = left_base.clone();
         if let Some(v) = &input.version {
-            left_plain += &format!(" v{v}");
-        }
-        let left_len = left_plain.len();
-
-        // Right: "model size Xontext XX% left" (ᗧ replaces X visually)
-        let mut right_plain = String::new();
-        if !model_str.is_empty() { right_plain += &format!("{model_str} "); }
-        if !ctx_size.is_empty() { right_plain += &format!("{ctx_size} "); }
-        right_plain += &format!("Xontext {ctx_remain}% left");
-        let right_len = right_plain.len();
-
-        let gap = total_w.saturating_sub(left_len + right_len).max(2);
-        let gap_pad = " ".repeat(gap);
-
-        let mut left_colored = format!("{ORANGE}CLAUDE{NC}");
-        if let Some(v) = &input.version {
-            left_colored += &format!(" {DIM}v{v}{NC}");
+            left_full += &format!(" {DIM}v{v}{NC}");
         }
 
-        let mut right_colored = String::new();
-        if !model_str.is_empty() { right_colored += &format!("{WHITE}{model_str}{NC} "); }
-        if !ctx_size.is_empty() { right_colored += &format!("{DIM}{ctx_size}{NC} "); }
         let ctx_c = colour_remain(ctx_remain);
-        right_colored += &format!("{YELLOW}ᗧ{NC}{DIM}ontext{NC} {ctx_c} {DIM}left{NC}");
+        let right_context = format!("{YELLOW}ᗧ{NC}{DIM}ontext{NC} {ctx_c} {DIM}left{NC}");
+        let mut right_full = String::new();
+        if !model_str.is_empty() { right_full += &format!("{WHITE}{model_str}{NC} "); }
+        if !ctx_size.is_empty() { right_full += &format!("{DIM}{ctx_size}{NC} "); }
+        right_full += &right_context;
 
-        let header = format!("{left_colored}{gap_pad}{right_colored}");
+        // 寬度不足時依序精簡：先拿掉版本號，再拿掉模型名稱與 context 大小；
+        // 最精簡版本最多 6 + 2 + 17 = 25 欄，在 MIN_TOTAL_W 下必定放得下。
+        let candidates = [
+            (&left_full, &right_full),
+            (&left_base, &right_full),
+            (&left_base, &right_context),
+        ];
+        let header = candidates
+            .into_iter()
+            .find_map(|(left, right)| align_header(left, right, total_w))
+            .unwrap_or_else(|| format!("{left_base}{}{right_context}", " ".repeat(HEADER_MIN_GAP)));
 
         // ── Footer ──────────────────────────────────────────────────
         let mut footer = String::new();
@@ -366,6 +374,42 @@ mod tests {
                 visible_width(line),
             );
         }
+    }
+
+    #[test]
+    fn test_header_fits_narrow_width_with_full_status_content() {
+        // 完整 header 需 39 欄；更窄時必須精簡內容而不是超出寬度
+        for width in [30, 35, 38] {
+            let lines = render_lines(&full_status_input(), width);
+            assert_eq!(
+                visible_width(&lines[0]),
+                width,
+                "header at width {width}: {:?}",
+                lines[0],
+            );
+            assert!(lines[0].contains("50%"), "header lost context remaining: {:?}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn test_header_drops_version_before_model_details() {
+        // 寬度 35：放不下版本號，但仍放得下模型名稱與 context 大小（6 + 2 + 24 = 32）
+        let header = &render_lines(&full_status_input(), 35)[0];
+
+        assert!(!header.contains("v2.1.0"), "{header:?}");
+        assert!(header.contains("Opus"), "{header:?}");
+        assert!(header.contains("1M"), "{header:?}");
+    }
+
+    #[test]
+    fn test_header_keeps_full_details_when_width_allows() {
+        // 寬度 39：剛好容納完整 header（13 + 2 + 24）
+        let header = &render_lines(&full_status_input(), 39)[0];
+
+        assert!(header.contains("v2.1.0"), "{header:?}");
+        assert!(header.contains("Opus"), "{header:?}");
+        assert!(header.contains("1M"), "{header:?}");
+        assert_eq!(visible_width(header), 39);
     }
 
     #[test]
