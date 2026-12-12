@@ -38,13 +38,13 @@ fn rep_hline(n: usize) -> String {
     (0..n).map(|_| format!("{BLUE}═{NC}")).collect()
 }
 
-/// Minimum spacing between the left and right header blocks.
-const HEADER_MIN_GAP: usize = 2;
+/// Minimum spacing between the left and right blocks of a status line.
+const STATUS_MIN_GAP: usize = 2;
 
-/// 將 header 左右區塊對齊到 `width`；保留最少間距仍放不下時回傳 None，交由呼叫端改用精簡版本。
-fn align_header(left: &str, right: &str, width: usize) -> Option<String> {
+/// 將狀態列左右區塊對齊到 `width`；保留最少間距仍放不下時回傳 None，交由呼叫端改用精簡版本。
+fn align_status_line(left: &str, right: &str, width: usize) -> Option<String> {
     let content_width = visible_width(left) + visible_width(right);
-    if content_width + HEADER_MIN_GAP > width {
+    if content_width + STATUS_MIN_GAP > width {
         return None;
     }
     Some(format!("{left}{}{right}", " ".repeat(width - content_width)))
@@ -203,48 +203,59 @@ impl Theme for Pacman {
         ];
         let header = candidates
             .into_iter()
-            .find_map(|(left, right)| align_header(left, right, total_w))
-            .unwrap_or_else(|| format!("{left_base}{}{right_context}", " ".repeat(HEADER_MIN_GAP)));
+            .find_map(|(left, right)| align_status_line(left, right, total_w))
+            .unwrap_or_else(|| format!("{left_base}{}{right_context}", " ".repeat(STATUS_MIN_GAP)));
 
         // ── Footer ──────────────────────────────────────────────────
         let mut footer = String::new();
 
         if week.is_some() || five.is_some() {
-            let mut limit_line = String::new();
-
-            if let Some(w) = week {
-                let w_c = colour_remain(week_remain);
-                limit_line += &format!("{PURPLE}ᗩ{NC} {DIM}7d{NC} {w_c}");
-                if let Some(reset) = w.resets_at {
-                    let rs = fmt_reset(reset);
-                    limit_line += &format!(" {DIM}↓{rs}{NC}");
+            // 額度區塊：完整版含重置倒數，精簡版只保留剩餘百分比
+            let limit_block = |with_reset: bool| -> String {
+                let mut block = String::new();
+                if let Some(w) = week {
+                    block += &format!("{PURPLE}ᗩ{NC} {DIM}7d{NC} {}", colour_remain(week_remain));
+                    if let Some(reset) = w.resets_at.filter(|_| with_reset) {
+                        block += &format!(" {DIM}↓{}{NC}", fmt_reset(reset));
+                    }
                 }
-            }
-
-            if let Some(f) = five {
-                if !limit_line.is_empty() { limit_line += "  "; }
-                let f_c = colour_remain(five_remain);
-                limit_line += &format!("{RED}ᗩ{NC} {DIM}5h{NC} {f_c}");
-                if let Some(reset) = f.resets_at {
-                    let rs = fmt_reset(reset);
-                    limit_line += &format!(" {DIM}↓{rs}{NC}");
+                if let Some(f) = five {
+                    if !block.is_empty() { block += "  "; }
+                    block += &format!("{RED}ᗩ{NC} {DIM}5h{NC} {}", colour_remain(five_remain));
+                    if let Some(reset) = f.resets_at.filter(|_| with_reset) {
+                        block += &format!(" {DIM}↓{}{NC}", fmt_reset(reset));
+                    }
                 }
-            }
+                block
+            };
+            let limits_full = limit_block(true);
+            let limits_compact = limit_block(false);
 
-            // Effort label follows the rate-limit block (hidden during GAME OVER).
-            if !game_over {
-                if let Some(e) = read_effort_level().filter(|s| !s.is_empty()) {
-                    limit_line += &format!("  {DIM}{e}{NC}");
-                }
-            }
-
-            // GAME OVER at the far right when a rate limit is exhausted.
-            if game_over {
-                let vis_len = visible_width(&limit_line);
-                let gap = total_w.saturating_sub(vis_len + 9).max(2);
-                limit_line += &" ".repeat(gap);
-                limit_line += &format!("{RED}GAME OVER{NC}");
-            }
+            let limit_line = if game_over {
+                // GAME OVER 靠右且一定保留；放不下時先拿掉重置時間。
+                // 最精簡版本最多 18 + 2 + 9 = 29 欄，在 MIN_TOTAL_W 下必定放得下。
+                let game_over_label = format!("{RED}GAME OVER{NC}");
+                [&limits_full, &limits_compact]
+                    .into_iter()
+                    .find_map(|limits| align_status_line(limits, &game_over_label, total_w))
+                    .unwrap_or_else(|| {
+                        format!("{limits_compact}{}{game_over_label}", " ".repeat(STATUS_MIN_GAP))
+                    })
+            } else {
+                // effort 緊接在額度後方；放不下時先拿掉重置時間，再拿掉 effort。
+                let effort = read_effort_level()
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!("  {DIM}{e}{NC}"))
+                    .unwrap_or_default();
+                [
+                    format!("{limits_full}{effort}"),
+                    format!("{limits_compact}{effort}"),
+                    limits_compact.clone(),
+                ]
+                .into_iter()
+                .find(|line| visible_width(line) <= total_w)
+                .unwrap_or(limits_compact)
+            };
 
             footer = format!("\n{limit_line}");
         }
@@ -410,6 +421,62 @@ mod tests {
         assert!(header.contains("Opus"), "{header:?}");
         assert!(header.contains("1M"), "{header:?}");
         assert_eq!(visible_width(header), 39);
+    }
+
+    /// 帶重置時間的狀態：7d 顯示 `↓6d23h`、5h 顯示 `↓4h59m`（各留緩衝避免執行期間跨分鐘）
+    fn status_with_reset_times(five_hour_used: f64) -> Input {
+        let now = crate::state::now_epoch();
+        let mut input = full_status_input();
+        input.rate_limits.seven_day = Some(RateLimit {
+            used_percentage: 50.0,
+            resets_at: Some(now + 6 * 86_400 + 23 * 3_600 + 1_800),
+        });
+        input.rate_limits.five_hour = Some(RateLimit {
+            used_percentage: five_hour_used,
+            resets_at: Some(now + 4 * 3_600 + 59 * 60 + 30),
+        });
+        input
+    }
+
+    #[test]
+    fn test_footer_fits_narrow_width_with_reset_times() {
+        // 兩組重置時間需 32 欄，窄於此時必須精簡內容而不是超出寬度
+        for width in [30, 31] {
+            let lines = render_lines(&status_with_reset_times(50.0), width);
+            assert_eq!(
+                visible_width(&lines[4]),
+                width,
+                "footer at width {width}: {:?}",
+                lines[4],
+            );
+            assert!(lines[4].contains("7d"), "{:?}", lines[4]);
+            assert!(lines[4].contains("5h"), "{:?}", lines[4]);
+        }
+    }
+
+    #[test]
+    fn test_footer_drops_reset_times_when_too_narrow() {
+        let footer = &render_lines(&status_with_reset_times(50.0), 30)[4];
+
+        assert!(!footer.contains('↓'), "{footer:?}");
+        assert!(footer.contains("50%"), "{footer:?}");
+    }
+
+    #[test]
+    fn test_footer_keeps_reset_times_when_width_allows() {
+        let footer = &render_lines(&status_with_reset_times(50.0), 80)[4];
+
+        assert!(footer.contains("6d23h"), "{footer:?}");
+        assert!(footer.contains("4h59m"), "{footer:?}");
+    }
+
+    #[test]
+    fn test_game_over_footer_fits_narrow_width_with_reset_times() {
+        // 完整 GAME OVER footer 需 42 欄；窄寬度下仍必須保留 GAME OVER
+        let lines = render_lines(&status_with_reset_times(100.0), 30);
+
+        assert_eq!(visible_width(&lines[4]), 30, "{:?}", lines[4]);
+        assert!(lines[4].contains("GAME OVER"), "{:?}", lines[4]);
     }
 
     #[test]
