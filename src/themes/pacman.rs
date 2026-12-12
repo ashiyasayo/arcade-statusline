@@ -3,7 +3,6 @@ use crate::models::{Input, RawState};
 use crate::settings::read_effort_level;
 use crate::themes::Theme;
 
-const DEFAULT_TOTAL_W: usize = 54;
 const MIN_TOTAL_W: usize = 30;
 const PAD: usize = 1;
 const BORDER: usize = 2; // left + right border chars
@@ -39,11 +38,23 @@ fn rep_hline(n: usize) -> String {
     (0..n).map(|_| format!("{BLUE}═{NC}")).collect()
 }
 
+/// Minimum spacing between the left and right blocks of a status line.
+const STATUS_MIN_GAP: usize = 2;
+
+/// 將狀態列左右區塊對齊到 `width`；保留最少間距仍放不下時回傳 None，交由呼叫端改用精簡版本。
+fn align_status_line(left: &str, right: &str, width: usize) -> Option<String> {
+    let content_width = visible_width(left) + visible_width(right);
+    if content_width + STATUS_MIN_GAP > width {
+        return None;
+    }
+    Some(format!("{left}{}{right}", " ".repeat(width - content_width)))
+}
+
 pub struct Pacman;
 
 impl Theme for Pacman {
     fn render(&self, input: &Input, _state: &RawState, max_width: usize) -> String {
-        let total_w = max_width.clamp(MIN_TOTAL_W, DEFAULT_TOTAL_W);
+        let total_w = max_width.max(MIN_TOTAL_W);
         let map_w = total_w - BORDER - PAD * 2;
         let pac_min = map_w.min(12);
 
@@ -170,74 +181,81 @@ impl Theme for Pacman {
         let ctx_size = input.context_window.size().map(fmt_tokens).unwrap_or_default();
         let model_str = input.model.display().unwrap_or_default();
 
-        let mut left_plain = "CLAUDE".to_string();
+        let left_base = format!("{ORANGE}CLAUDE{NC}");
+        let mut left_full = left_base.clone();
         if let Some(v) = &input.version {
-            left_plain += &format!(" v{v}");
-        }
-        let left_len = left_plain.len();
-
-        // Right: "model size Xontext XX% left" (ᗧ replaces X visually)
-        let mut right_plain = String::new();
-        if !model_str.is_empty() { right_plain += &format!("{model_str} "); }
-        if !ctx_size.is_empty() { right_plain += &format!("{ctx_size} "); }
-        right_plain += &format!("Xontext {ctx_remain}% left");
-        let right_len = right_plain.len();
-
-        let gap = total_w.saturating_sub(left_len + right_len).max(2);
-        let gap_pad = " ".repeat(gap);
-
-        let mut left_colored = format!("{ORANGE}CLAUDE{NC}");
-        if let Some(v) = &input.version {
-            left_colored += &format!(" {DIM}v{v}{NC}");
+            left_full += &format!(" {DIM}v{v}{NC}");
         }
 
-        let mut right_colored = String::new();
-        if !model_str.is_empty() { right_colored += &format!("{WHITE}{model_str}{NC} "); }
-        if !ctx_size.is_empty() { right_colored += &format!("{DIM}{ctx_size}{NC} "); }
         let ctx_c = colour_remain(ctx_remain);
-        right_colored += &format!("{YELLOW}ᗧ{NC}{DIM}ontext{NC} {ctx_c} {DIM}left{NC}");
+        let right_context = format!("{YELLOW}ᗧ{NC}{DIM}ontext{NC} {ctx_c} {DIM}left{NC}");
+        let mut right_full = String::new();
+        if !model_str.is_empty() { right_full += &format!("{WHITE}{model_str}{NC} "); }
+        if !ctx_size.is_empty() { right_full += &format!("{DIM}{ctx_size}{NC} "); }
+        right_full += &right_context;
 
-        let header = format!("{left_colored}{gap_pad}{right_colored}");
+        // 寬度不足時依序精簡：先拿掉版本號，再拿掉模型名稱與 context 大小；
+        // 最精簡版本最多 6 + 2 + 17 = 25 欄，在 MIN_TOTAL_W 下必定放得下。
+        let candidates = [
+            (&left_full, &right_full),
+            (&left_base, &right_full),
+            (&left_base, &right_context),
+        ];
+        let header = candidates
+            .into_iter()
+            .find_map(|(left, right)| align_status_line(left, right, total_w))
+            .unwrap_or_else(|| format!("{left_base}{}{right_context}", " ".repeat(STATUS_MIN_GAP)));
 
         // ── Footer ──────────────────────────────────────────────────
         let mut footer = String::new();
 
         if week.is_some() || five.is_some() {
-            let mut limit_line = String::new();
-
-            if let Some(w) = week {
-                let w_c = colour_remain(week_remain);
-                limit_line += &format!("{PURPLE}ᗩ{NC} {DIM}7d{NC} {w_c}");
-                if let Some(reset) = w.resets_at {
-                    let rs = fmt_reset(reset);
-                    limit_line += &format!(" {DIM}↓{rs}{NC}");
+            // 額度區塊：完整版含重置倒數，精簡版只保留剩餘百分比
+            let limit_block = |with_reset: bool| -> String {
+                let mut block = String::new();
+                if let Some(w) = week {
+                    block += &format!("{PURPLE}ᗩ{NC} {DIM}7d{NC} {}", colour_remain(week_remain));
+                    if let Some(reset) = w.resets_at.filter(|_| with_reset) {
+                        block += &format!(" {DIM}↓{}{NC}", fmt_reset(reset));
+                    }
                 }
-            }
-
-            if let Some(f) = five {
-                if !limit_line.is_empty() { limit_line += "  "; }
-                let f_c = colour_remain(five_remain);
-                limit_line += &format!("{RED}ᗩ{NC} {DIM}5h{NC} {f_c}");
-                if let Some(reset) = f.resets_at {
-                    let rs = fmt_reset(reset);
-                    limit_line += &format!(" {DIM}↓{rs}{NC}");
+                if let Some(f) = five {
+                    if !block.is_empty() { block += "  "; }
+                    block += &format!("{RED}ᗩ{NC} {DIM}5h{NC} {}", colour_remain(five_remain));
+                    if let Some(reset) = f.resets_at.filter(|_| with_reset) {
+                        block += &format!(" {DIM}↓{}{NC}", fmt_reset(reset));
+                    }
                 }
-            }
+                block
+            };
+            let limits_full = limit_block(true);
+            let limits_compact = limit_block(false);
 
-            // Effort label follows the rate-limit block (hidden during GAME OVER).
-            if !game_over {
-                if let Some(e) = read_effort_level().filter(|s| !s.is_empty()) {
-                    limit_line += &format!("  {DIM}{e}{NC}");
-                }
-            }
-
-            // GAME OVER at the far right when a rate limit is exhausted.
-            if game_over {
-                let vis_len = visible_width(&limit_line);
-                let gap = total_w.saturating_sub(vis_len + 9).max(2);
-                limit_line += &" ".repeat(gap);
-                limit_line += &format!("{RED}GAME OVER{NC}");
-            }
+            let limit_line = if game_over {
+                // GAME OVER 靠右且一定保留；放不下時先拿掉重置時間。
+                // 最精簡版本最多 18 + 2 + 9 = 29 欄，在 MIN_TOTAL_W 下必定放得下。
+                let game_over_label = format!("{RED}GAME OVER{NC}");
+                [&limits_full, &limits_compact]
+                    .into_iter()
+                    .find_map(|limits| align_status_line(limits, &game_over_label, total_w))
+                    .unwrap_or_else(|| {
+                        format!("{limits_compact}{}{game_over_label}", " ".repeat(STATUS_MIN_GAP))
+                    })
+            } else {
+                // effort 緊接在額度後方；放不下時先拿掉重置時間，再拿掉 effort。
+                let effort = read_effort_level()
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!("  {DIM}{e}{NC}"))
+                    .unwrap_or_default();
+                [
+                    format!("{limits_full}{effort}"),
+                    format!("{limits_compact}{effort}"),
+                    limits_compact.clone(),
+                ]
+                .into_iter()
+                .find(|line| visible_width(line) <= total_w)
+                .unwrap_or(limits_compact)
+            };
 
             footer = format!("\n{limit_line}");
         }
@@ -266,5 +284,214 @@ impl Theme for Pacman {
             result += &format!("\n{}", pad_to_width(&footer_trimmed, target));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ContextWindow, ModelField, RateLimit, RateLimits};
+
+    // 輸出行序：0 header、1 上框、2 遊戲列、3 下框、4 footer
+    const BOARD_LINES: std::ops::RangeInclusive<usize> = 1..=3;
+
+    fn render_lines(input: &Input, width: usize) -> Vec<String> {
+        Pacman
+            .render(input, &RawState::default(), width)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn full_status_input() -> Input {
+        Input {
+            model: ModelField::Obj {
+                display_name: Some("Opus".to_string()),
+                id: None,
+            },
+            version: Some("2.1.0".to_string()),
+            context_window: ContextWindow {
+                used_percentage: 50.0,
+                context_window_size: Some(1_000_000),
+                total_tokens: None,
+            },
+            rate_limits: RateLimits {
+                // resets_at 設為 None，避免倒數字串長度隨執行時間變動
+                five_hour: Some(RateLimit {
+                    used_percentage: 50.0,
+                    resets_at: None,
+                }),
+                seven_day: Some(RateLimit {
+                    used_percentage: 50.0,
+                    resets_at: None,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn test_board_lines_match_requested_width() {
+        let input = Input::default();
+        for width in [40, 80, 120] {
+            let lines = render_lines(&input, width);
+            for index in BOARD_LINES {
+                assert_eq!(
+                    visible_width(&lines[index]),
+                    width,
+                    "board line {index} at width {width}: {:?}",
+                    lines[index],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wider_width_extends_map() {
+        // context 0% 時 Pac-Man 固定在起點，其右側皆為豆子，豆子數量反映地圖長度
+        let input = Input::default();
+        let count_dots = |width: usize| render_lines(&input, width)[2].matches('·').count();
+
+        let narrow_dots = count_dots(40);
+        let wide_dots = count_dots(100);
+
+        assert!(narrow_dots > 0);
+        assert_eq!(wide_dots - narrow_dots, 60);
+    }
+
+    #[test]
+    fn test_width_below_minimum_is_clamped() {
+        let input = Input::default();
+        for width in [0, 10, MIN_TOTAL_W - 1] {
+            let lines = render_lines(&input, width);
+            for index in BOARD_LINES {
+                assert_eq!(visible_width(&lines[index]), MIN_TOTAL_W);
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_lines_fit_width_with_full_status_content() {
+        let width = 60;
+        let lines = render_lines(&full_status_input(), width);
+
+        assert_eq!(lines.len(), 5, "expected header, board and footer");
+        assert!(lines[0].contains("50%"));
+        assert!(lines[4].contains("5h"));
+        for line in &lines {
+            assert_eq!(
+                visible_width(line),
+                width,
+                "line width {} != {width}: {line:?}",
+                visible_width(line),
+            );
+        }
+    }
+
+    #[test]
+    fn test_header_fits_narrow_width_with_full_status_content() {
+        // 完整 header 需 39 欄；更窄時必須精簡內容而不是超出寬度
+        for width in [30, 35, 38] {
+            let lines = render_lines(&full_status_input(), width);
+            assert_eq!(
+                visible_width(&lines[0]),
+                width,
+                "header at width {width}: {:?}",
+                lines[0],
+            );
+            assert!(lines[0].contains("50%"), "header lost context remaining: {:?}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn test_header_drops_version_before_model_details() {
+        // 寬度 35：放不下版本號，但仍放得下模型名稱與 context 大小（6 + 2 + 24 = 32）
+        let header = &render_lines(&full_status_input(), 35)[0];
+
+        assert!(!header.contains("v2.1.0"), "{header:?}");
+        assert!(header.contains("Opus"), "{header:?}");
+        assert!(header.contains("1M"), "{header:?}");
+    }
+
+    #[test]
+    fn test_header_keeps_full_details_when_width_allows() {
+        // 寬度 39：剛好容納完整 header（13 + 2 + 24）
+        let header = &render_lines(&full_status_input(), 39)[0];
+
+        assert!(header.contains("v2.1.0"), "{header:?}");
+        assert!(header.contains("Opus"), "{header:?}");
+        assert!(header.contains("1M"), "{header:?}");
+        assert_eq!(visible_width(header), 39);
+    }
+
+    /// 帶重置時間的狀態：7d 顯示 `↓6d23h`、5h 顯示 `↓4h59m`（各留緩衝避免執行期間跨分鐘）
+    fn status_with_reset_times(five_hour_used: f64) -> Input {
+        let now = crate::state::now_epoch();
+        let mut input = full_status_input();
+        input.rate_limits.seven_day = Some(RateLimit {
+            used_percentage: 50.0,
+            resets_at: Some(now + 6 * 86_400 + 23 * 3_600 + 1_800),
+        });
+        input.rate_limits.five_hour = Some(RateLimit {
+            used_percentage: five_hour_used,
+            resets_at: Some(now + 4 * 3_600 + 59 * 60 + 30),
+        });
+        input
+    }
+
+    #[test]
+    fn test_footer_fits_narrow_width_with_reset_times() {
+        // 兩組重置時間需 32 欄，窄於此時必須精簡內容而不是超出寬度
+        for width in [30, 31] {
+            let lines = render_lines(&status_with_reset_times(50.0), width);
+            assert_eq!(
+                visible_width(&lines[4]),
+                width,
+                "footer at width {width}: {:?}",
+                lines[4],
+            );
+            assert!(lines[4].contains("7d"), "{:?}", lines[4]);
+            assert!(lines[4].contains("5h"), "{:?}", lines[4]);
+        }
+    }
+
+    #[test]
+    fn test_footer_drops_reset_times_when_too_narrow() {
+        let footer = &render_lines(&status_with_reset_times(50.0), 30)[4];
+
+        assert!(!footer.contains('↓'), "{footer:?}");
+        assert!(footer.contains("50%"), "{footer:?}");
+    }
+
+    #[test]
+    fn test_footer_keeps_reset_times_when_width_allows() {
+        let footer = &render_lines(&status_with_reset_times(50.0), 80)[4];
+
+        assert!(footer.contains("6d23h"), "{footer:?}");
+        assert!(footer.contains("4h59m"), "{footer:?}");
+    }
+
+    #[test]
+    fn test_game_over_footer_fits_narrow_width_with_reset_times() {
+        // 完整 GAME OVER footer 需 42 欄；窄寬度下仍必須保留 GAME OVER
+        let lines = render_lines(&status_with_reset_times(100.0), 30);
+
+        assert_eq!(visible_width(&lines[4]), 30, "{:?}", lines[4]);
+        assert!(lines[4].contains("GAME OVER"), "{:?}", lines[4]);
+    }
+
+    #[test]
+    fn test_game_over_footer_fits_width() {
+        let mut input = full_status_input();
+        input.rate_limits.five_hour = Some(RateLimit {
+            used_percentage: 100.0,
+            resets_at: None,
+        });
+        let width = 60;
+        let lines = render_lines(&input, width);
+
+        assert!(lines[4].contains("GAME OVER"));
+        for line in &lines {
+            assert_eq!(visible_width(line), width, "{line:?}");
+        }
     }
 }
